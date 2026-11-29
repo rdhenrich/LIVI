@@ -75,14 +75,27 @@ const MSG_OFFER: u8 = 2;
 const MSG_REQUEST: u8 = 3;
 const MSG_ACK: u8 = 5;
 
+/// How long a reply's lease is (option 51), and how long an address stays held for a client that has gone quiet.
+const LEASE_SECS: u32 = 86_400;
+
+struct Lease {
+    mac: [u8; 6],
+    ip: u8,
+    seen: u64,
+}
+
+/// One address per client, never the same address to two clients that are still within their lease. The table
+/// holds at most one entry per pool address, so clients that come and go (iOS rotates its private Wi-Fi address)
+/// can't grow it. When every address is held, the one quiet the longest is handed on.
 struct Leases {
-    entries: Vec<([u8; 6], u8)>,
+    entries: Vec<Lease>,
     next: u8,
     pool_start: u8,
     pool_end: u8,
 }
 impl Leases {
     fn new(pool_start: u8, pool_end: u8) -> Self {
+        let pool_end = pool_end.max(pool_start);
         Self {
             entries: Vec::new(),
             next: pool_start,
@@ -90,17 +103,31 @@ impl Leases {
             pool_end,
         }
     }
-    fn assign(&mut self, mac: [u8; 6]) -> u8 {
-        if let Some(&(_, ip)) = self.entries.iter().find(|(m, _)| *m == mac) {
-            return ip;
+
+    /// `now` is seconds on any steady clock.
+    fn assign(&mut self, mac: [u8; 6], now: u64) -> u8 {
+        if let Some(l) = self.entries.iter_mut().find(|l| l.mac == mac) {
+            l.seen = now;
+            return l.ip;
         }
-        let ip = self.next;
-        self.next = if self.next >= self.pool_end {
-            self.pool_start
-        } else {
-            self.next + 1
+        self.entries
+            .retain(|l| now.saturating_sub(l.seen) < u64::from(LEASE_SECS));
+        let (start, end) = (self.pool_start, self.pool_end);
+        let size = u16::from(end - start) + 1;
+        let free = (0..size)
+            .map(|k| start + ((u16::from(self.next - start) + k) % size) as u8)
+            .find(|ip| !self.entries.iter().any(|l| l.ip == *ip));
+        let ip = match free {
+            Some(ip) => ip,
+            None => {
+                let oldest = (0..self.entries.len())
+                    .min_by_key(|&i| self.entries[i].seen)
+                    .expect("a full pool has entries");
+                self.entries.swap_remove(oldest).ip
+            }
         };
-        self.entries.push((mac, ip));
+        self.next = if ip >= end { start } else { ip + 1 };
+        self.entries.push(Lease { mac, ip, seen: now });
         ip
     }
 }
@@ -168,6 +195,7 @@ pub fn serve_with(
         eprintln!("[dhcp] bound to :67 on {iface}");
 
         let leases = Mutex::new(Leases::new(pool_start, pool_end));
+        let started = std::time::Instant::now();
         let mut buf = [0u8; 1500];
         loop {
             let mut from: libc::sockaddr_in = std::mem::zeroed();
@@ -226,7 +254,7 @@ pub fn serve_with(
 
             let last_octet = {
                 let mut l = leases.lock().unwrap();
-                l.assign(chaddr)
+                l.assign(chaddr, started.elapsed().as_secs())
             };
             let so = server_ip.octets();
             let yiaddr = Ipv4Addr::new(so[0], so[1], so[2], last_octet);
@@ -302,7 +330,8 @@ fn build_reply(
     b.extend_from_slice(&[OPT_MSGTYPE, 1, msgtype]);
     b.extend_from_slice(&[OPT_SERVER, 4]);
     b.extend_from_slice(&server_ip.octets());
-    b.extend_from_slice(&[OPT_LEASE, 4, 0, 0x01, 0x51, 0x80]);
+    b.extend_from_slice(&[OPT_LEASE, 4]);
+    b.extend_from_slice(&LEASE_SECS.to_be_bytes());
     b.extend_from_slice(&[OPT_SUBNET, 4, 255, 255, 255, 0]);
     if let Some(router) = options.router {
         b.extend_from_slice(&[OPT_ROUTER, 4]);
@@ -429,5 +458,79 @@ mod tests {
                 "reply must fit the minimum DHCP message size"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    fn mac(n: u32) -> [u8; 6] {
+        let b = n.to_be_bytes();
+        [2, 0, b[0], b[1], b[2], b[3]]
+    }
+
+    #[test]
+    fn same_client_same_address() {
+        let mut l = Leases::new(100, 199);
+        let a = l.assign(mac(1), 0);
+        assert_eq!(l.assign(mac(2), 1), 101);
+        assert_eq!(l.assign(mac(1), 5000), a);
+    }
+
+    #[test]
+    fn full_pool_never_doubles_up_a_live_address() {
+        let mut l = Leases::new(100, 104);
+        for n in 0..5 {
+            l.assign(mac(n), u64::from(n));
+        }
+        // Pool full: the newcomer takes the address of the one quiet the longest (mac 0).
+        let ip = l.assign(mac(99), 10);
+        assert_eq!(ip, 100);
+        let mut held: Vec<u8> = l.entries.iter().map(|e| e.ip).collect();
+        held.sort_unstable();
+        held.dedup();
+        assert_eq!(held.len(), l.entries.len());
+        assert!(l.entries.iter().all(|e| e.mac != mac(0)));
+    }
+
+    #[test]
+    fn expired_leases_free_their_address() {
+        let mut l = Leases::new(100, 101);
+        l.assign(mac(1), 0);
+        l.assign(mac(2), 0);
+        let later = u64::from(LEASE_SECS) + 1;
+        l.assign(mac(3), later);
+        assert_eq!(l.entries.len(), 1);
+    }
+
+    #[test]
+    fn rotating_addresses_cannot_grow_the_table() {
+        let mut l = Leases::new(100, 199);
+        let mut seed = 0x2545_f491_u32;
+        for t in 0..20_000u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let ip = l.assign(mac(seed), t);
+            assert!((100..=199).contains(&ip));
+            assert!(l.entries.len() <= 100);
+        }
+        let mut held: Vec<u8> = l.entries.iter().map(|e| e.ip).collect();
+        held.sort_unstable();
+        held.dedup();
+        assert_eq!(held.len(), l.entries.len());
+    }
+
+    #[test]
+    fn odd_pools_hold() {
+        let mut l = Leases::new(1, 254);
+        assert_eq!(l.assign(mac(1), 0), 1);
+        let mut one = Leases::new(50, 50);
+        assert_eq!(one.assign(mac(1), 0), 50);
+        assert_eq!(one.assign(mac(2), 1), 50);
+        assert_eq!(one.entries.len(), 1);
+        let mut backwards = Leases::new(20, 10);
+        assert_eq!(backwards.assign(mac(1), 0), 20);
     }
 }
