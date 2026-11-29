@@ -14,6 +14,7 @@ const OPT_LEASE: u8 = 51;
 const OPT_SERVER: u8 = 54;
 const OPT_ROUTER: u8 = 3;
 const OPT_DNS: u8 = 6;
+const OPT_REQUESTED: u8 = 50;
 const OPT_END: u8 = 255;
 /// At most this many DNS servers go into a reply (option 6 carries 4 bytes each).
 pub const MAX_DNS: usize = 3;
@@ -104,8 +105,10 @@ impl Leases {
         }
     }
 
+    /// `wanted` is the address the client asks for (option 50, or the one it renews), if any. It gets it when it's
+    /// in the pool and no other client holds it, so clients keep their addresses across a restart of this server.
     /// `now` is seconds on any steady clock.
-    fn assign(&mut self, mac: [u8; 6], now: u64) -> u8 {
+    fn assign(&mut self, mac: [u8; 6], wanted: Option<u8>, now: u64) -> u8 {
         if let Some(l) = self.entries.iter_mut().find(|l| l.mac == mac) {
             l.seen = now;
             return l.ip;
@@ -113,6 +116,12 @@ impl Leases {
         self.entries
             .retain(|l| now.saturating_sub(l.seen) < u64::from(LEASE_SECS));
         let (start, end) = (self.pool_start, self.pool_end);
+        if let Some(ip) = wanted.filter(|ip| (start..=end).contains(ip))
+            && !self.entries.iter().any(|l| l.ip == ip)
+        {
+            self.entries.push(Lease { mac, ip, seen: now });
+            return ip;
+        }
         let size = u16::from(end - start) + 1;
         let free = (0..size)
             .map(|k| start + ((u16::from(self.next - start) + k) % size) as u8)
@@ -225,6 +234,7 @@ pub fn serve_with(
             let chaddr: [u8; 6] = pkt[28..34].try_into().unwrap();
 
             let mut msgtype = 0u8;
+            let mut requested: Option<[u8; 4]> = None;
             let mut i = 240;
             while i < pkt.len() {
                 let code = pkt[i];
@@ -246,6 +256,9 @@ pub fn serve_with(
                 if code == OPT_MSGTYPE && !val.is_empty() {
                     msgtype = val[0];
                 }
+                if code == OPT_REQUESTED && val.len() == 4 {
+                    requested = val.try_into().ok();
+                }
                 i += 2 + len;
             }
             if !(msgtype == MSG_DISCOVER || msgtype == MSG_REQUEST) {
@@ -254,7 +267,13 @@ pub fn serve_with(
 
             let last_octet = {
                 let mut l = leases.lock().unwrap();
-                l.assign(chaddr, started.elapsed().as_secs())
+                let ciaddr: [u8; 4] = pkt[12..16].try_into().unwrap();
+                let so = server_ip.octets();
+                let wanted = requested
+                    .or((ciaddr != [0; 4]).then_some(ciaddr))
+                    .filter(|a| a[..3] == so[..3])
+                    .map(|a| a[3]);
+                l.assign(chaddr, wanted, started.elapsed().as_secs())
             };
             let so = server_ip.octets();
             let yiaddr = Ipv4Addr::new(so[0], so[1], so[2], last_octet);
@@ -473,19 +492,19 @@ mod lease_tests {
     #[test]
     fn same_client_same_address() {
         let mut l = Leases::new(100, 199);
-        let a = l.assign(mac(1), 0);
-        assert_eq!(l.assign(mac(2), 1), 101);
-        assert_eq!(l.assign(mac(1), 5000), a);
+        let a = l.assign(mac(1), None, 0);
+        assert_eq!(l.assign(mac(2), None, 1), 101);
+        assert_eq!(l.assign(mac(1), None, 5000), a);
     }
 
     #[test]
     fn full_pool_never_doubles_up_a_live_address() {
         let mut l = Leases::new(100, 104);
         for n in 0..5 {
-            l.assign(mac(n), u64::from(n));
+            l.assign(mac(n), None, u64::from(n));
         }
         // Pool full: the newcomer takes the address of the one quiet the longest (mac 0).
-        let ip = l.assign(mac(99), 10);
+        let ip = l.assign(mac(99), None, 10);
         assert_eq!(ip, 100);
         let mut held: Vec<u8> = l.entries.iter().map(|e| e.ip).collect();
         held.sort_unstable();
@@ -497,10 +516,10 @@ mod lease_tests {
     #[test]
     fn expired_leases_free_their_address() {
         let mut l = Leases::new(100, 101);
-        l.assign(mac(1), 0);
-        l.assign(mac(2), 0);
+        l.assign(mac(1), None, 0);
+        l.assign(mac(2), None, 0);
         let later = u64::from(LEASE_SECS) + 1;
-        l.assign(mac(3), later);
+        l.assign(mac(3), None, later);
         assert_eq!(l.entries.len(), 1);
     }
 
@@ -512,7 +531,7 @@ mod lease_tests {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            let ip = l.assign(mac(seed), t);
+            let ip = l.assign(mac(seed), None, t);
             assert!((100..=199).contains(&ip));
             assert!(l.entries.len() <= 100);
         }
@@ -525,12 +544,27 @@ mod lease_tests {
     #[test]
     fn odd_pools_hold() {
         let mut l = Leases::new(1, 254);
-        assert_eq!(l.assign(mac(1), 0), 1);
+        assert_eq!(l.assign(mac(1), None, 0), 1);
         let mut one = Leases::new(50, 50);
-        assert_eq!(one.assign(mac(1), 0), 50);
-        assert_eq!(one.assign(mac(2), 1), 50);
+        assert_eq!(one.assign(mac(1), None, 0), 50);
+        assert_eq!(one.assign(mac(2), None, 1), 50);
         assert_eq!(one.entries.len(), 1);
         let mut backwards = Leases::new(20, 10);
-        assert_eq!(backwards.assign(mac(1), 0), 20);
+        assert_eq!(backwards.assign(mac(1), None, 0), 20);
+    }
+
+    #[test]
+    fn a_client_keeps_the_address_it_asks_for() {
+        let mut l = Leases::new(100, 199);
+        // After a restart the table is empty; the Pi and the phone ask for what they had.
+        assert_eq!(l.assign(mac(7), Some(150), 0), 150);
+        assert_eq!(l.assign(mac(8), Some(100), 0), 100);
+        // Someone else asking for a held address gets a different one.
+        let other = l.assign(mac(9), Some(150), 1);
+        assert_ne!(other, 150);
+        // Outside the pool: ignored.
+        assert!((100..=199).contains(&l.assign(mac(10), Some(20), 2)));
+        // A known client keeps its address whatever it asks for.
+        assert_eq!(l.assign(mac(7), Some(160), 3), 150);
     }
 }
